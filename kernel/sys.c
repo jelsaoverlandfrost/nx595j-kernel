@@ -1247,6 +1247,10 @@ SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
 	down_read(&uts_sem);
 	memcpy(&tmp, utsname(), sizeof(tmp));
 	up_read(&uts_sem);
+	/* nx595j-hos4: mainline netbpfload/netd refuse kernels < 4.9/4.14 */
+	if (!strcmp(current->comm, "netbpfload") || !strcmp(current->comm, "netd") ||
+	    !strcmp(current->comm, "bpfloader"))
+		strlcpy(tmp.release, "5.10.253", sizeof(tmp.release));
 	if (copy_to_user(name, &tmp, sizeof(tmp)))
 		return -EFAULT;
 
