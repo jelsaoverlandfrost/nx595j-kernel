@@ -24,6 +24,36 @@
 #include "mdss_dsi_phy.h"
 #include "mdss_dba_utils.h"
 #include "mdss_livedisplay.h"
+#include <linux/reboot.h>
+
+/*
+ * nx595j: touch shares PM8998 L14 with the panel. While the touch wake
+ * gesture is enabled, leave the panel supplies on at blank so the touch
+ * controller can keep scanning (Nubia CONFIG_NUBIA_LCD_KEEP_POWER_ON).
+ * Set by the synaptics_dsx wake_gesture node.
+ */
+unsigned int nubia_wakeup_gesture;
+EXPORT_SYMBOL(nubia_wakeup_gesture);
+static bool nx595j_panel_power_kept;
+static bool nx595j_shutting_down;
+
+static int nx595j_lcd_reboot_cb(struct notifier_block *nb,
+				unsigned long code, void *unused)
+{
+	if (code == SYS_DOWN || code == SYS_HALT || code == SYS_POWER_OFF)
+		WRITE_ONCE(nx595j_shutting_down, true);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block nx595j_lcd_reboot_nb = {
+	.notifier_call = nx595j_lcd_reboot_cb,
+};
+
+static int __init nx595j_lcd_keep_power_init(void)
+{
+	return register_reboot_notifier(&nx595j_lcd_reboot_nb);
+}
+late_initcall(nx595j_lcd_keep_power_init);
 
 #define CMDLINE_DSI_CTL_NUM_STRING_LEN 2
 
@@ -365,6 +395,12 @@ static int mdss_dsi_panel_power_off(struct mdss_panel_data *pdata)
 	ctrl_pdata = container_of(pdata, struct mdss_dsi_ctrl_pdata,
 				panel_data);
 
+	if (READ_ONCE(nubia_wakeup_gesture) && !READ_ONCE(nx595j_shutting_down)) {
+		nx595j_panel_power_kept = true;
+		pr_info("%s: wake gesture on, keeping panel power\n", __func__);
+		goto end;
+	}
+
 	ret = mdss_dsi_panel_reset(pdata, 0);
 	if (ret) {
 		pr_warn("%s: Panel reset failed. rc=%d\n", __func__, ret);
@@ -398,13 +434,22 @@ static int mdss_dsi_panel_power_on(struct mdss_panel_data *pdata)
 	ctrl_pdata = container_of(pdata, struct mdss_dsi_ctrl_pdata,
 				panel_data);
 
-	ret = msm_dss_enable_vreg(
-		ctrl_pdata->panel_power_data.vreg_config,
-		ctrl_pdata->panel_power_data.num_vreg, 1);
-	if (ret) {
-		pr_err("%s: failed to enable vregs for %s\n",
-			__func__, __mdss_dsi_pm_name(DSI_PANEL_PM));
-		return ret;
+	if (nx595j_panel_power_kept) {
+		/* Supplies were left on at blank; only cycle the reset line. */
+		nx595j_panel_power_kept = false;
+		if (pdata->panel_info.mipi.lp11_init) {
+			mdss_dsi_panel_reset(pdata, 0);
+			usleep_range(11000, 11000);
+		}
+	} else {
+		ret = msm_dss_enable_vreg(
+			ctrl_pdata->panel_power_data.vreg_config,
+			ctrl_pdata->panel_power_data.num_vreg, 1);
+		if (ret) {
+			pr_err("%s: failed to enable vregs for %s\n",
+				__func__, __mdss_dsi_pm_name(DSI_PANEL_PM));
+			return ret;
+		}
 	}
 
 	/*
