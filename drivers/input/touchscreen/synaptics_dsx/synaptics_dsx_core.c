@@ -5051,6 +5051,7 @@ static int synaptics_rmi4_early_suspend(struct early_suspend *h)
 		}
 		synaptics_rmi4_wakeup_gesture(rmi4_data, true);
 		enable_irq_wake(rmi4_data->irq);
+		rmi4_data->wg_armed = true;
 		goto exit;
 	}
 
@@ -5179,6 +5180,7 @@ static int synaptics_rmi4_powerdown(struct synaptics_rmi4_data *rmi4_data)
 		}
 		synaptics_rmi4_wakeup_gesture(rmi4_data, true);
 		enable_irq_wake(rmi4_data->irq);
+		rmi4_data->wg_armed = true;
 		goto exit;
 	}
 
@@ -5225,7 +5227,12 @@ static int synaptics_rmi4_wakeup(struct synaptics_rmi4_data *rmi4_data)
 
 	synaptics_rmi4_secure_touch_stop(rmi4_data, true);
 
-	if (rmi4_data->enable_wakeup_gesture) {
+	/*
+	 * Follow what powerdown actually did: the gesture setting may have
+	 * changed while the screen was off.
+	 */
+	if (rmi4_data->wg_armed) {
+		rmi4_data->wg_armed = false;
 		disable_irq_wake(rmi4_data->irq);
 		synaptics_rmi4_wakeup_gesture(rmi4_data, false);
 		goto exit;

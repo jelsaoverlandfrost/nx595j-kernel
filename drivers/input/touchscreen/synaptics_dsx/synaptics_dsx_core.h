@@ -436,6 +436,7 @@ struct synaptics_rmi4_data {
 	bool stay_awake;
 	bool fb_ready;
 	bool fb_resumed_early;
+	bool wg_armed;
 	bool f11_wakeup_gesture;
 	bool f12_wakeup_gesture;
 	bool enable_wakeup_gesture;
