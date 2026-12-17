@@ -3635,10 +3635,15 @@ flash_prog_mode:
 		}
 	}
 
-	if (rmi4_data->f11_wakeup_gesture || rmi4_data->f12_wakeup_gesture)
-		rmi4_data->enable_wakeup_gesture = WAKEUP_GESTURE;
-	else
+	/*
+	 * Keep the user's wake_gesture setting across device resets (the
+	 * nx595j unblank reset re-queries the device every screen-on).
+	 */
+	if (!(rmi4_data->f11_wakeup_gesture || rmi4_data->f12_wakeup_gesture))
 		rmi4_data->enable_wakeup_gesture = false;
+	else if (!rmi4_data->initialized)
+		rmi4_data->enable_wakeup_gesture = WAKEUP_GESTURE;
+	WRITE_ONCE(nubia_wakeup_gesture, rmi4_data->enable_wakeup_gesture);
 
 	synaptics_rmi4_set_configured(rmi4_data);
 
