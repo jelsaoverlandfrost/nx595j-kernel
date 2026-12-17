@@ -288,7 +288,7 @@ static int smb2_parse_dt(struct smb2 *chip)
 		chip->dt.wd_bark_time = DEFAULT_WD_BARK_TIME;
 
 	chip->dt.no_battery = of_property_read_bool(node,
-						"qcom,batteryless-platform");
+						"qcom,batteryless-platform") || nx595j_dcpower;
 
 	chip->dt.no_pd = of_property_read_bool(node,
 						"qcom,pd-not-supported");
@@ -1171,9 +1171,17 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 			rc = smblib_get_prop_batt_status(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_HEALTH:
+		if (nx595j_dcpower) {
+			val->intval = POWER_SUPPLY_HEALTH_GOOD;
+			break;
+		}
 		rc = smblib_get_prop_batt_health(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_PRESENT:
+		if (nx595j_dcpower) {
+			val->intval = 1;
+			break;
+		}
 		rc = smblib_get_prop_batt_present(chg, val);
 		break;
 	case POWER_SUPPLY_PROP_CHARGING_ENABLED:
@@ -1271,6 +1279,10 @@ static int smb2_batt_get_prop(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 	case POWER_SUPPLY_PROP_TEMP:
 	case POWER_SUPPLY_PROP_TIME_TO_FULL_NOW:
+		if (nx595j_dcpower && psp == POWER_SUPPLY_PROP_TEMP) {
+			val->intval = 250;
+			break;
+		}
 		rc = smblib_get_prop_from_bms(chg, psp, val);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:

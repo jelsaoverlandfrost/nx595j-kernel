@@ -119,6 +119,8 @@ static int wp502x_current_limit(struct wp502x *chip)
 {
 	int temperature, voltage, soc, limit, usb_limit;
 
+	if (nx595j_dcpower)
+		return 0;
 	if (wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_PD_ACTIVE) != 0 ||
 	    wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_PR_SWAP) != 0 ||
 	    wp502x_read_supply(chip->usb, POWER_SUPPLY_PROP_TYPEC_MODE) !=

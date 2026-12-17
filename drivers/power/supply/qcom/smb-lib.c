@@ -794,6 +794,21 @@ static void smblib_uusb_removal(struct smb_charger *chg)
 			"Couldn't un-vote DCP from USB ICL rc=%d\n", rc);
 }
 
+/*
+ * nx595j: direct-power mode for phones run from a bench supply on the
+ * battery terminals (no battery, no thermistor, no battery ID). Enabled by
+ * androidboot.nx595j_dcpower=1 on the kernel command line.
+ */
+bool nx595j_dcpower;
+static int __init nx595j_dcpower_setup(char *str)
+{
+	nx595j_dcpower = str && str[0] == '1';
+	if (nx595j_dcpower)
+		pr_info("nx595j: direct-power mode: fake battery, charging off\n");
+	return 1;
+}
+__setup("androidboot.nx595j_dcpower=", nx595j_dcpower_setup);
+
 void smblib_suspend_on_debug_battery(struct smb_charger *chg)
 {
 	int rc;
