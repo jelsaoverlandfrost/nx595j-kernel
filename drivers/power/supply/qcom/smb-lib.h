@@ -564,4 +564,6 @@ int smblib_force_ufp(struct smb_charger *chg);
 int smblib_init(struct smb_charger *chg);
 void smblib_cancel_work(struct smb_charger *chg);
 int smblib_deinit(struct smb_charger *chg);
+extern bool nx595j_dcpower;
+
 #endif /* __SMB2_CHARGER_H */
