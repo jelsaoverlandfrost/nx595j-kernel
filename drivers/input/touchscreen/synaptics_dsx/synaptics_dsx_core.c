@@ -134,6 +134,7 @@ static int synaptics_rmi4_check_status(struct synaptics_rmi4_data *rmi4_data,
 		bool *was_in_bl_mode);
 static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data);
 static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data);
+static void synaptics_rmi4_wake_check_work(struct work_struct *work);
 static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data,
 		bool rebuild);
 #ifndef CONFIG_FB
@@ -4747,6 +4748,7 @@ static int synaptics_rmi4_probe(struct platform_device *pdev)
 	mutex_init(&rmi4_data->rmi4_irq_enable_mutex);
 	mutex_init(&rmi4_data->pm_mutex);
 	INIT_WORK(&rmi4_data->rmi4_probe_work, synaptics_rmi4_defer_probe);
+	INIT_DELAYED_WORK(&rmi4_data->wake_check_work, synaptics_rmi4_wake_check_work);
 	platform_set_drvdata(pdev, rmi4_data);
 	vir_button_map = hw_if->board_data->vir_button_map;
 	synaptics_rmi4_secure_touch_init(rmi4_data);
@@ -4798,6 +4800,7 @@ static int synaptics_rmi4_remove(struct platform_device *pdev)
 	mutex_unlock(&rmi4_data->pm_mutex);
 	synaptics_rmi4_unregister_notifier(rmi4_data);
 	cancel_work_sync(&rmi4_data->rmi4_probe_work);
+	cancel_delayed_work_sync(&rmi4_data->wake_check_work);
 
 	if (!rmi4_data->initialized)
 		return 0;
@@ -4853,10 +4856,46 @@ static int synaptics_rmi4_remove(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * nx595j: touch is resumed (power, reset, reinit) before the panel is
+ * initialized, because both share PM8998 L14. Panel power-on can leave the
+ * controller configured but silent: no more ATTN interrupts, so the
+ * spontaneous-reset handling in the IRQ path never runs and touch stays dead
+ * until the next blank/unblank. Once the panel is on, reset it again.
+ */
+#define NX595J_WAKE_CHECK_MS 50
+
+static void synaptics_rmi4_wake_check_work(struct work_struct *work)
+{
+	struct synaptics_rmi4_data *rmi4_data = container_of(to_delayed_work(work),
+			struct synaptics_rmi4_data, wake_check_work);
+	struct synaptics_rmi4_f01_device_status status;
+	int ret;
+
+	mutex_lock(&rmi4_data->pm_mutex);
+	if (rmi4_data->removing || rmi4_data->suspend || !rmi4_data->fb_ready)
+		goto unlock;
+
+	ret = synaptics_rmi4_reg_read(rmi4_data, rmi4_data->f01_data_base_addr,
+				      status.data, sizeof(status.data));
+	dev_info(rmi4_data->pdev->dev.parent,
+		 "wake check: f01 status read %d, 0x%02x\n", ret,
+		 ret < 0 ? 0 : status.data[0]);
+
+	ret = synaptics_rmi4_reset_device(rmi4_data, false);
+	if (ret < 0)
+		dev_err(rmi4_data->pdev->dev.parent,
+			"wake check: reset failed: %d\n", ret);
+unlock:
+	mutex_unlock(&rmi4_data->pm_mutex);
+}
+
 static void synaptics_rmi4_display_state(struct synaptics_rmi4_data *rmi4_data,
 				       bool active)
 {
 	int ret = 0;
+	bool recheck = active && rmi4_data->fb_resumed_early &&
+		       rmi4_data->hw_if->board_data->is_nx595j;
 
 	mutex_lock(&rmi4_data->pm_mutex);
 	if (rmi4_data->removing)
@@ -4873,6 +4912,12 @@ static void synaptics_rmi4_display_state(struct synaptics_rmi4_data *rmi4_data,
 		dev_warn(&rmi4_data->pdev->dev,
 			 "Failed to %s touchscreen: %d\n",
 			 active ? "resume" : "suspend", ret);
+
+	if (!active)
+		cancel_delayed_work(&rmi4_data->wake_check_work);
+	else if (recheck && !ret && !rmi4_data->suspend)
+		schedule_delayed_work(&rmi4_data->wake_check_work,
+				      msecs_to_jiffies(NX595J_WAKE_CHECK_MS));
 
 unlock:
 	mutex_unlock(&rmi4_data->pm_mutex);
