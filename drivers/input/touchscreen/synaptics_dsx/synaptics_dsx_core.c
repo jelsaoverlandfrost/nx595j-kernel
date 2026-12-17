@@ -203,6 +203,9 @@ static ssize_t synaptics_rmi4_virtual_key_map_show(struct kobject *kobj,
 
 static irqreturn_t synaptics_rmi4_irq(int irq, void *data);
 
+/* nx595j: tells mdss_dsi to keep panel power while the gesture is on */
+extern unsigned int nubia_wakeup_gesture;
+
 #if defined(CONFIG_SECURE_TOUCH_SYNAPTICS_DSX)
 static ssize_t synaptics_rmi4_secure_touch_enable_show(struct device *dev,
 		struct device_attribute *attr, char *buf);
@@ -1135,6 +1138,8 @@ static ssize_t synaptics_rmi4_wake_gesture_store(struct device *dev,
 
 	if (rmi4_data->f11_wakeup_gesture || rmi4_data->f12_wakeup_gesture)
 		rmi4_data->enable_wakeup_gesture = input;
+
+	WRITE_ONCE(nubia_wakeup_gesture, rmi4_data->enable_wakeup_gesture);
 
 	return count;
 }
