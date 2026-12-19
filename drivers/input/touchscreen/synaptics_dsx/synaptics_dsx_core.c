@@ -133,6 +133,214 @@ enum subsystem {
 static int synaptics_rmi4_check_status(struct synaptics_rmi4_data *rmi4_data,
 		bool *was_in_bl_mode);
 static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data);
+
+/*
+ * nx595j: edge mistouch suppression.
+ *
+ * HyperOS (EdgeSuppressionManager) computes rectangles near the screen edges in
+ * portrait panel coordinates and hands them to the touchfeature HAL, which writes
+ * them to the edge_zones attribute as groups of 8 integers:
+ *   type position x1 y1 x2 y2 time node
+ * type 2 = absolute (always dropped), 1 = conditional, 0 = corner.
+ *
+ * A finger that touches down inside a zone is held back:
+ *  - if it moves out of every zone it is released, first at its original
+ *    touch-down point so edge swipes (Back gesture) keep their start point;
+ *  - if it lifts quickly inside a conditional/corner zone it is replayed as a
+ *    tap, so keys at the screen edge still work;
+ *  - if it rests in the zone (grip, palm) it is never reported.
+ */
+#define NX_EDGE_MAX_RECTS 16
+#define NX_EDGE_MAX_FINGERS 16
+#define NX_EDGE_TAP_MS 250
+
+struct nx_edge_rect {
+	int type;
+	int x1, y1, x2, y2;
+};
+
+enum { NX_EDGE_IDLE = 0, NX_EDGE_PASS, NX_EDGE_HELD };
+
+static struct nx_edge_rect nx_edge_rects[NX_EDGE_MAX_RECTS];
+static int nx_edge_nrects;
+static DEFINE_SPINLOCK(nx_edge_lock);
+
+static struct {
+	unsigned char mode;
+	bool absolute;
+	int x, y;
+	unsigned long down;
+} nx_edge_st[NX_EDGE_MAX_FINGERS];
+
+static unsigned long nx_edge_tap_mask;
+static int nx_edge_tap_x[NX_EDGE_MAX_FINGERS], nx_edge_tap_y[NX_EDGE_MAX_FINGERS];
+
+/* returns -1 if outside all zones, else the highest zone type hit */
+static int nx_edge_zone(int x, int y)
+{
+	unsigned long flags;
+	int i, hit = -1;
+
+	spin_lock_irqsave(&nx_edge_lock, flags);
+	for (i = 0; i < nx_edge_nrects; i++) {
+		struct nx_edge_rect *r = &nx_edge_rects[i];
+
+		if (x >= r->x1 && x <= r->x2 && y >= r->y1 && y <= r->y2 &&
+				r->type > hit)
+			hit = r->type;
+	}
+	spin_unlock_irqrestore(&nx_edge_lock, flags);
+	return hit;
+}
+
+/* true = do not report this finger in this frame */
+static bool nx_edge_filter(unsigned char finger, int *x, int *y)
+{
+	int zone;
+
+	if (finger >= NX_EDGE_MAX_FINGERS)
+		return false;
+
+	switch (nx_edge_st[finger].mode) {
+	case NX_EDGE_IDLE:
+		zone = nx_edge_zone(*x, *y);
+		if (zone < 0) {
+			nx_edge_st[finger].mode = NX_EDGE_PASS;
+			return false;
+		}
+		nx_edge_st[finger].mode = NX_EDGE_HELD;
+		nx_edge_st[finger].absolute = (zone == 2);
+		nx_edge_st[finger].x = *x;
+		nx_edge_st[finger].y = *y;
+		nx_edge_st[finger].down = jiffies;
+		return true;
+	case NX_EDGE_HELD:
+		if (nx_edge_zone(*x, *y) >= 0)
+			return true;
+		nx_edge_st[finger].mode = NX_EDGE_PASS;
+		*x = nx_edge_st[finger].x;
+		*y = nx_edge_st[finger].y;
+		return false;
+	default:
+		return false;
+	}
+}
+
+/* finger lifted: queue a tap if it was a short touch held in a soft zone */
+static void nx_edge_lift(unsigned char finger)
+{
+	if (finger >= NX_EDGE_MAX_FINGERS)
+		return;
+	if (nx_edge_st[finger].mode == NX_EDGE_HELD &&
+			!nx_edge_st[finger].absolute &&
+			time_before(jiffies, nx_edge_st[finger].down +
+				msecs_to_jiffies(NX_EDGE_TAP_MS))) {
+		nx_edge_tap_x[finger] = nx_edge_st[finger].x;
+		nx_edge_tap_y[finger] = nx_edge_st[finger].y;
+		__set_bit(finger, &nx_edge_tap_mask);
+	}
+	nx_edge_st[finger].mode = NX_EDGE_IDLE;
+}
+
+static void nx_edge_reset_from(unsigned char first)
+{
+	unsigned char f;
+
+	for (f = first; f < NX_EDGE_MAX_FINGERS; f++)
+		nx_edge_st[f].mode = NX_EDGE_IDLE;
+}
+
+/* called after the frame's input_sync, with the report mutex held */
+static void nx_edge_send_taps(struct input_dev *dev, bool others_down)
+{
+	unsigned long mask = nx_edge_tap_mask;
+	int f;
+
+	nx_edge_tap_mask = 0;
+	if (!mask)
+		return;
+	for_each_set_bit(f, &mask, NX_EDGE_MAX_FINGERS) {
+		input_mt_slot(dev, f);
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, 1);
+		input_report_abs(dev, ABS_MT_POSITION_X, nx_edge_tap_x[f]);
+		input_report_abs(dev, ABS_MT_POSITION_Y, nx_edge_tap_y[f]);
+	}
+	input_report_key(dev, BTN_TOUCH, 1);
+	input_report_key(dev, BTN_TOOL_FINGER, 1);
+	input_sync(dev);
+	for_each_set_bit(f, &mask, NX_EDGE_MAX_FINGERS) {
+		input_mt_slot(dev, f);
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, 0);
+	}
+	if (!others_down) {
+		input_report_key(dev, BTN_TOUCH, 0);
+		input_report_key(dev, BTN_TOOL_FINGER, 0);
+	}
+	input_sync(dev);
+}
+
+static ssize_t nx_edge_zones_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	unsigned long flags;
+	int i, len = 0;
+
+	spin_lock_irqsave(&nx_edge_lock, flags);
+	for (i = 0; i < nx_edge_nrects; i++)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%d %d %d %d %d\n",
+				nx_edge_rects[i].type,
+				nx_edge_rects[i].x1, nx_edge_rects[i].y1,
+				nx_edge_rects[i].x2, nx_edge_rects[i].y2);
+	spin_unlock_irqrestore(&nx_edge_lock, flags);
+	return len;
+}
+
+static ssize_t nx_edge_zones_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct nx_edge_rect rects[NX_EDGE_MAX_RECTS];
+	int vals[8];
+	int n = 0, nv = 0;
+	unsigned long flags;
+	char *copy, *cur, *tok;
+
+	copy = kstrndup(buf, count, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	cur = copy;
+	while ((tok = strsep(&cur, " \t\n,")) != NULL) {
+		if (!*tok)
+			continue;
+		if (kstrtoint(tok, 10, &vals[nv])) {
+			kfree(copy);
+			return -EINVAL;
+		}
+		if (++nv < 8)
+			continue;
+		nv = 0;
+		/* skip empty rectangles (HyperOS sends zeros for unused slots) */
+		if (vals[4] <= vals[2] || vals[5] <= vals[3])
+			continue;
+		if (n >= NX_EDGE_MAX_RECTS)
+			continue;
+		rects[n].type = vals[0];
+		rects[n].x1 = vals[2];
+		rects[n].y1 = vals[3];
+		rects[n].x2 = vals[4];
+		rects[n].y2 = vals[5];
+		n++;
+	}
+	kfree(copy);
+	if (nv) /* trailing partial group */
+		return -EINVAL;
+
+	spin_lock_irqsave(&nx_edge_lock, flags);
+	memcpy(nx_edge_rects, rects, n * sizeof(rects[0]));
+	nx_edge_nrects = n;
+	spin_unlock_irqrestore(&nx_edge_lock, flags);
+	pr_info("synaptics: edge zones set (%d)\n", n);
+	return count;
+}
 static int synaptics_rmi4_reinit_device(struct synaptics_rmi4_data *rmi4_data);
 static void synaptics_rmi4_wake_check_work(struct work_struct *work);
 static int synaptics_rmi4_reset_device(struct synaptics_rmi4_data *rmi4_data,
@@ -728,6 +936,9 @@ static struct device_attribute attrs[] = {
 	__ATTR(wake_gesture, 0664,
 			synaptics_rmi4_wake_gesture_show,
 			synaptics_rmi4_wake_gesture_store),
+	__ATTR(edge_zones, 0664,
+			nx_edge_zones_show,
+			nx_edge_zones_store),
 #if defined(CONFIG_SECURE_TOUCH_SYNAPTICS_DSX)
 	__ATTR(secure_touch_enable, 0664,
 			synaptics_rmi4_secure_touch_enable_show,
@@ -1581,6 +1792,7 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 		return 0;
 
 	data = (struct synaptics_rmi4_f12_finger_data *)fhandler->data;
+	nx_edge_reset_from(fingers_to_process);
 
 #ifdef REPORT_2D_PRESSURE
 	if (rmi4_data->report_pressure) {
@@ -1629,6 +1841,8 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 		case F12_GLOVED_FINGER_STATUS:
 			/* Stylus has priority over fingers */
 			if (stylus_presence)
+				break;
+			if (nx_edge_filter(finger, &x, &y))
 				break;
 #ifdef TYPE_B_PROTOCOL
 			input_mt_slot(rmi4_data->input_dev, finger);
@@ -1750,6 +1964,7 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 			input_mt_report_slot_state(rmi4_data->input_dev,
 					MT_TOOL_FINGER, 0);
 #endif
+			nx_edge_lift(finger);
 			break;
 		}
 	}
@@ -1782,6 +1997,7 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 	}
 
 	input_sync(rmi4_data->input_dev);
+	nx_edge_send_taps(rmi4_data->input_dev, touch_count != 0);
 
 	mutex_unlock(&(rmi4_data->rmi4_report_mutex));
 
@@ -4133,6 +4349,8 @@ static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data)
 	unsigned char ii;
 
 	mutex_lock(&(rmi4_data->rmi4_report_mutex));
+	nx_edge_reset_from(0);
+	nx_edge_tap_mask = 0;
 
 #ifdef TYPE_B_PROTOCOL
 	for (ii = 0; ii < rmi4_data->num_of_fingers; ii++) {
