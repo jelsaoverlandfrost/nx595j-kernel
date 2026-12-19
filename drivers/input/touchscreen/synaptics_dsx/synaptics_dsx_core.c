@@ -250,15 +250,57 @@ static void nx_edge_reset_from(unsigned char first)
 		nx_edge_st[f].mode = NX_EDGE_IDLE;
 }
 
-/* called after the frame's input_sync, with the report mutex held */
-static void nx_edge_send_taps(struct input_dev *dev, bool others_down)
+/*
+ * A replayed tap is pressed now and released NX_EDGE_TAP_UP_MS later: apps such
+ * as keyboards ignore a press and release with the same timestamp. A pending
+ * release is sent early if the touch IC reports anything before then.
+ */
+#define NX_EDGE_TAP_UP_MS 40
+
+static unsigned long nx_edge_up_mask;
+static struct synaptics_rmi4_data *nx_edge_rmi4;
+static void nx_edge_tap_up_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nx_edge_tap_up_work, nx_edge_tap_up_work_fn);
+
+/* report mutex held */
+static void nx_edge_flush_up(struct input_dev *dev)
 {
+	unsigned long mask = nx_edge_up_mask;
+	int f;
+
+	nx_edge_up_mask = 0;
+	if (!mask || !dev)
+		return;
+	for_each_set_bit(f, &mask, NX_EDGE_MAX_FINGERS) {
+		input_mt_slot(dev, f);
+		input_mt_report_slot_state(dev, MT_TOOL_FINGER, 0);
+	}
+	input_mt_report_pointer_emulation(dev, false);
+	input_sync(dev);
+}
+
+static void nx_edge_tap_up_work_fn(struct work_struct *work)
+{
+	struct synaptics_rmi4_data *rmi4_data = nx_edge_rmi4;
+
+	if (!rmi4_data)
+		return;
+	mutex_lock(&(rmi4_data->rmi4_report_mutex));
+	nx_edge_flush_up(rmi4_data->input_dev);
+	mutex_unlock(&(rmi4_data->rmi4_report_mutex));
+}
+
+/* called after the frame's input_sync, with the report mutex held */
+static void nx_edge_send_taps(struct synaptics_rmi4_data *rmi4_data)
+{
+	struct input_dev *dev = rmi4_data->input_dev;
 	unsigned long mask = nx_edge_tap_mask;
 	int f;
 
 	nx_edge_tap_mask = 0;
 	if (!mask)
 		return;
+	nx_edge_flush_up(dev);
 	for_each_set_bit(f, &mask, NX_EDGE_MAX_FINGERS) {
 		input_mt_slot(dev, f);
 		input_mt_report_slot_state(dev, MT_TOOL_FINGER, 1);
@@ -268,15 +310,10 @@ static void nx_edge_send_taps(struct input_dev *dev, bool others_down)
 	input_report_key(dev, BTN_TOUCH, 1);
 	input_report_key(dev, BTN_TOOL_FINGER, 1);
 	input_sync(dev);
-	for_each_set_bit(f, &mask, NX_EDGE_MAX_FINGERS) {
-		input_mt_slot(dev, f);
-		input_mt_report_slot_state(dev, MT_TOOL_FINGER, 0);
-	}
-	if (!others_down) {
-		input_report_key(dev, BTN_TOUCH, 0);
-		input_report_key(dev, BTN_TOOL_FINGER, 0);
-	}
-	input_sync(dev);
+	nx_edge_up_mask = mask;
+	nx_edge_rmi4 = rmi4_data;
+	mod_delayed_work(system_wq, &nx_edge_tap_up_work,
+			msecs_to_jiffies(NX_EDGE_TAP_UP_MS));
 }
 
 static ssize_t nx_edge_zones_show(struct device *dev,
@@ -320,6 +357,13 @@ static ssize_t nx_edge_zones_store(struct device *dev,
 		nv = 0;
 		/* skip empty rectangles (HyperOS sends zeros for unused slots) */
 		if (vals[4] <= vals[2] || vals[5] <= vals[3])
+			continue;
+		/*
+		 * nx595j: only the long sides reach the glass edge (top and
+		 * bottom have bezels), so keep side strips only: drop corner
+		 * blocks (type 0) and horizontal top/bottom strips.
+		 */
+		if (vals[0] == 0 || vals[5] - vals[3] <= vals[4] - vals[2])
 			continue;
 		if (n >= NX_EDGE_MAX_RECTS)
 			continue;
@@ -1806,6 +1850,7 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 #endif
 
 	mutex_lock(&(rmi4_data->rmi4_report_mutex));
+	nx_edge_flush_up(rmi4_data->input_dev);
 
 	for (finger = 0; finger < fingers_to_process; finger++) {
 		finger_data = data + finger;
@@ -1997,7 +2042,7 @@ static int synaptics_rmi4_f12_abs_report(struct synaptics_rmi4_data *rmi4_data,
 	}
 
 	input_sync(rmi4_data->input_dev);
-	nx_edge_send_taps(rmi4_data->input_dev, touch_count != 0);
+	nx_edge_send_taps(rmi4_data);
 
 	mutex_unlock(&(rmi4_data->rmi4_report_mutex));
 
@@ -4351,6 +4396,7 @@ static int synaptics_rmi4_free_fingers(struct synaptics_rmi4_data *rmi4_data)
 	mutex_lock(&(rmi4_data->rmi4_report_mutex));
 	nx_edge_reset_from(0);
 	nx_edge_tap_mask = 0;
+	nx_edge_up_mask = 0;
 
 #ifdef TYPE_B_PROTOCOL
 	for (ii = 0; ii < rmi4_data->num_of_fingers; ii++) {
