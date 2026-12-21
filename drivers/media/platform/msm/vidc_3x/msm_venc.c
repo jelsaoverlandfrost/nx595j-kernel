@@ -1454,7 +1454,7 @@ static u32 get_frame_size_nv12(int plane, u32 height, u32 width)
 
 static u32 get_frame_size_nv12_ubwc(int plane, u32 height, u32 width)
 {
-	return VENUS_BUFFER_SIZE(COLOR_FMT_NV12_UBWC, width, height);
+	return msm_vidc_nv12_ubwc_size(width, height);
 }
 
 static u32 get_frame_size_rgba(int plane, u32 height, u32 width)

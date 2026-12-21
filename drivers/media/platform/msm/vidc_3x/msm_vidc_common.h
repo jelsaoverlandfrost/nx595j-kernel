@@ -106,4 +106,33 @@ int msm_vidc_comm_s_parm(struct msm_vidc_inst *inst, struct v4l2_streamparm *a);
 bool msm_comm_turbo_session(struct msm_vidc_inst *inst);
 struct msm_vidc_inst *get_inst(struct msm_vidc_core *core, void *session_id);
 void put_inst(struct msm_vidc_inst *inst);
+
+/*
+ * Size of an NV12 UBWC frame as the MSM8998 (kernel 4.4) userspace computes it.
+ *
+ * Newer versions of VENUS_BUFFER_SIZE() add padding for later chips. The
+ * gralloc and OMX libraries on MSM8998 allocate with the formula below, so
+ * asking for the padded size makes videobuf2 reject every buffer (-EINVAL).
+ */
+static inline u32 msm_vidc_nv12_ubwc_size(u32 width, u32 height)
+{
+	const u32 fmt = COLOR_FMT_NV12_UBWC;
+	u32 y_stride, size;
+
+	if (!width || !height)
+		return 0;
+
+	y_stride = VENUS_Y_STRIDE(fmt, width);
+	size = ALIGN(y_stride * VENUS_Y_SCANLINES(fmt, height), SZ_4K);
+	size += ALIGN(VENUS_UV_STRIDE(fmt, width) *
+			VENUS_UV_SCANLINES(fmt, height), SZ_4K);
+	size += ALIGN(VENUS_Y_META_STRIDE(fmt, width) *
+			VENUS_Y_META_SCANLINES(fmt, height), SZ_4K);
+	size += ALIGN(VENUS_UV_META_STRIDE(fmt, width) *
+			VENUS_UV_META_SCANLINES(fmt, height), SZ_4K);
+	size += max_t(u32, SZ_16K, 64 * y_stride);
+
+	return ALIGN(size, SZ_4K);
+}
+
 #endif
